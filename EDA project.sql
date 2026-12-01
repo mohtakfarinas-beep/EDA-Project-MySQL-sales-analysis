@@ -97,16 +97,28 @@ Select distinct category from dim_products;
 Select distinct subcategory from dim_products;
 
                                                    -- Date exploration
+ /*                                                  
+update  dim_customers
+set birthdate = null
+where birthdate < '1900-01-01';
+
+update  dim_customers
+set birthdate = null
+where birthdate < '1900-01-01';
+select * from dim_customers where birthdate is null;                                               
+select  * from fact_sales where order_date is null;                                           
+   */                                                
 Select order_date from fact_sales;
 Select Min(order_date), max(order_date) ,
 timestampdiff(Year,min(order_date) ,Max(order_date)) years_between
 from fact_sales;
 
 -- Oldest customer
-Select customer_key, first_name,last_name,Min(birthdate) from dim_customers
+Select customer_key, first_name,last_name,min(birthdate) as min_bd from dim_customers
 group by customer_key, first_name,last_name
+Having min_bd is not null
 order by min(birthdate) 
-limit 1 ;
+ limit 1;
 
 -- Youngest
 Select customer_key, first_name,last_name,max(birthdate) from dim_customers
@@ -169,9 +181,9 @@ group by category;
 
 -- Average cost in every category 
 Select category , round(avg(cost),2) average
-from fact_sales join dim_products on fact_sales.product_key = dim_products.product_key
+from dim_products 
 group by category
-order by average DESC ;
+ ;
 
 -- Total revenue for each category 
 
@@ -184,17 +196,15 @@ order by revenue DESC ;
 -- Total revenue by each customer
 Select customer_key , sum(sales_amount)
 From fact_sales
-group by customer_key;
+group by customer_key
+order by sum(sales_amount) desc ;
 
 
 -- Total quantity by country
 
-SELECT 
-    country, SUM(quantity)
-FROM
-    fact_sales
-        JOIN
-    dim_customers ON fact_sales.customer_key = dim_customers.customer_key
+select country, SUM(quantity)
+from fact_sales
+join dim_customers ON fact_sales.customer_key = dim_customers.customer_key
 GROUP BY country;
 
 
@@ -227,3 +237,163 @@ from fact_sales join dim_customers on fact_sales.customer_key = dim_customers.cu
 group by dim_customers.customer_key, first_name ,last_name
 Limit 5
 ;
+
+  -- Over time analysis --
+Select 
+Year(order_date) years,
+month(order_date) mounths , 
+Sum(sales_amount ) sales,
+Count(distinct customer_key) as nmber_of_customers ,
+Sum(quantity) as items_sold
+from fact_sales
+Where order_date is not null
+Group by year(order_date) ,month(order_date)
+order by year(order_date);
+
+
+-- Cumulative analysis ------
+
+Select  years,sales, 
+Sum(sales) over(order by years) running_totalsales,
+AVG(aveg) over(order by years) running_avgsales
+from(
+Select
+year( order_date) years,
+Sum(sales_amount) sales,
+avg(sales_amount) aveg
+ from fact_sales
+ Where order_date is not null
+ group by year( order_date) )y;
+
+
+-- Analyze the yearly performance of products by comparing each product sales to both its average sales performance and the previous year sales
+Select *,
+Lag(sales) over (partition by product_name order by years  ) previous_year_sales,
+sales- Lag(sales) over (partition by product_name order by years  ) as diff_sales,
+Case when sales > Lag(sales) over (partition by product_name order by years  ) then 'Increase'
+      when sales < Lag(sales) over (partition by product_name order by years  ) then 'Decrease'
+      else 'No change'end sales_change,
+avg(sales) over(partition by product_name ) as Average_sales,
+ (sales- AVG(sales) over(partition by product_name )) as diff_avg,
+ Case when (sales- AVG(sales) over(partition by product_name )) > AVG(sales) over(partition by product_name ) then 'Above average'
+      when (sales- AVG(sales) over(partition by product_name )) < AVG(sales) over(partition by product_name ) then 'below average'
+      else 'Avg'end Avg_change
+from(
+Select  product_name,year(order_date) years,
+SUM(sales_amount) sales
+from fact_sales
+join dim_products on fact_sales.product_key = dim_products.product_key
+where order_date is not null
+
+group by product_name,year(order_date))y;
+
+-- Which categories contribute the most to overall sales
+
+With category_sales as (
+select category, sum(sales_amount) sales 
+from dim_products p
+join fact_sales s on p.product_key = s.product_key 
+group by category 
+)
+Select * ,
+
+ concat(round(sales / Sum(sales) over()  * 100,1),'%') as sales_percentage
+from category_sales
+order by sales_percentage desc  ;
+
+
+--  segment the products into cost rage and count how many products fall into each segment
+-- so basically here wr are turning a measure which the cost into a dimention to segment our products
+
+With product_segments as (
+Select product_key, product_name, cost,
+case when cost < 100 then 'below 100'
+     when cost between 100 and 500 then '100-500'
+     when cost between 500 and 1000 then '500-1000'
+     else 'above 1000' end cost_seg
+From dim_products )
+
+select cost_seg,count(product_key) as number_of_product
+from product_segments
+group by cost_seg;
+
+
+
+/* group customers into three segements based on their spending behavior
+ - VIP : customres with at leatst 12 months of history and spending more then 5000 $
+ -Regular :customres with at leatst 12 months of history and spending  5000 $ or less
+ new : customers wth a lifespan less than 12 months
+ and find the total number of customers by each group */
+ With customers_segments as (
+ select s.customer_key,first_name,last_name ,
+ SUM(sales_amount) as sales,
+ TIMESTAMPDIFF(month,min(order_date),max(order_date)) as months
+ from fact_sales s
+ left join dim_customers c on s.customer_key = c.customer_key 
+ group by customer_key,first_name,last_name )
+ 
+ 
+ select segments,
+ count(customer_key) as the_number_for_each_segment
+ from(
+ Select customer_key, 
+ case when months >= 12 and sales > 5000 then 'VIP'
+      when months >= 12 and sales < 5000 then 'regular'
+      else 'new' end as segments
+ from customers_segments)l
+ group by segments
+ order by count(customer_key);
+ 
+ -- A customer report 
+ 
+ WITH base_query as (
+ Select 
+ order_number,
+ order_date,
+ product_key,
+ sales_amount,
+ quantity,
+ s.customer_key,
+ customer_number,
+ concat( first_name,' ',last_name) full_name,
+ TIMESTAMPDIFF(year, birthdate,Now()) age
+ From fact_sales s 
+ left join dim_customers c 
+ on s.customer_key = c.customer_key
+ where order_date is not null ),
+ 
+  customer_agg as (
+ Select customer_key,full_name,customer_number,age,
+ Count(distinct order_number) total_orders,
+ Sum(sales_amount) total_sales,
+ Sum(quantity) total_quantity,
+ count(Distinct product_key) total_products,
+ TIMESTAMPDIFF(month,min(order_date),max(order_date)) as lifespan,
+ Max(order_date) last_order
+ From base_query
+ group by customer_key,full_name,customer_number,age)
+ 
+ 
+ Select 
+ customer_key, 
+ full_name, 
+ age,
+ customer_number,
+  total_orders, 
+  total_sales,
+  total_quantity,
+  total_products,
+  lifespan,
+  case when lifespan >= 12 and total_sales > 5000 then 'VIP'
+      when lifespan >= 12 and total_sales < 5000 then 'regular'
+      else 'new' end as segments,
+   TIMESTAMPDIFF(month,last_order,now()) months_since_last_order,
+   case when tital_sales = 0 then 0
+        else toal_sales/total_orders 
+        end as avg_order_value
+ from customer_agg;
+ 
+ 
+ 
+ 
+ 
